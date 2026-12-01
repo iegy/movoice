@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <sys/stat.h>
 
 static std::string str(JNIEnv* e, jbyteArray a) {
     if (!a) return {};
@@ -54,17 +56,52 @@ static void write_wav(const std::string& path,const float* samples,size_t frames
     for(size_t i=0;i<frames*channels;i++){float x=std::isfinite(samples[i])?samples[i]:0.f;put16(o,static_cast<uint16_t>(static_cast<int16_t>(std::lrint(std::clamp(x,-1.f,1.f)*32767.f))));}
     o.close(); if(!o) throw std::runtime_error("WAV write failed");
 }
-extern "C" JNIEXPORT jstring JNICALL Java_net_iegy_movoice_MainActivity_generate(JNIEnv* e,jclass,jbyteArray model,jbyteArray text,jbyteArray ref,jbyteArray transcript,jbyteArray style,jbyteArray out,jint steps,jfloat speed) {
+// Single warm session, serialized across Activity instances. Rebuild when the model
+// is replaced or the backend/thread count changes. Free in reverse ownership order.
+struct WarmSession {
+    std::unique_ptr<audiocpp_registry,decltype(&audiocpp_registry_free)> reg{nullptr,audiocpp_registry_free};
+    std::unique_ptr<audiocpp_model,decltype(&audiocpp_model_free)> model{nullptr,audiocpp_model_free};
+    std::unique_ptr<audiocpp_session,decltype(&audiocpp_session_free)> session{nullptr,audiocpp_session_free};
+    std::string path, backend;
+    ino_t inode=0; dev_t device=0; off_t size=0; int threads=0;
+    void clear(){session.reset();model.reset();reg.reset();path.clear();}
+    void ensure(const std::string& p,const std::string& b,int n){
+        struct stat info{};
+        if(stat(p.c_str(),&info)!=0) throw std::runtime_error("Model not found");
+        if(session && p==path && b==backend && n==threads && info.st_ino==inode && info.st_dev==device && info.st_size==size) return;
+        clear();
+        try {
+            audiocpp_registry* rp=nullptr; auto rc=audiocpp_registry_create(nullptr,&rp);reg.reset(rp);check(rc);
+            audiocpp_model* mp=nullptr; audiocpp_model_config mc={"omnivoice",nullptr,nullptr,nullptr};
+            rc=audiocpp_model_load(reg.get(),p.c_str(),&mc,nullptr,&mp);model.reset(mp);check(rc);
+            audiocpp_backend_config bc={b.c_str(),0,n};
+            audiocpp_session* sp=nullptr;
+            rc=audiocpp_session_create(model.get(),"tts","offline",&bc,nullptr,&sp);session.reset(sp);check(rc);
+            path=p;backend=b;threads=n;inode=info.st_ino;device=info.st_dev;size=info.st_size;
+        } catch(...) {clear();throw;}
+    }
+};
+static std::mutex sessionMutex;
+static WarmSession warm;
+extern "C" JNIEXPORT void JNICALL Java_net_iegy_movoice_MainActivity_releaseEngine(JNIEnv*,jclass){
+    std::lock_guard<std::mutex> lock(sessionMutex);warm.clear();
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_net_iegy_movoice_MainActivity_hasVulkan(JNIEnv*,jclass){
+#ifdef MOVOICE_HAS_VULKAN
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}
+extern "C" JNIEXPORT jstring JNICALL Java_net_iegy_movoice_MainActivity_generate(JNIEnv* e,jclass,jbyteArray model,jbyteArray text,jbyteArray ref,jbyteArray transcript,jbyteArray style,jbyteArray out,jint steps,jfloat speed,jint threads,jboolean useVulkan) {
+    std::lock_guard<std::mutex> lock(sessionMutex);
     try {
         const auto m=str(e,model), t=str(e,text), r=str(e,ref), tr=str(e,transcript), st=str(e,style), o=str(e,out);
-        audiocpp_registry* rp=nullptr; check(audiocpp_registry_create(nullptr,&rp));
-        std::unique_ptr<audiocpp_registry,decltype(&audiocpp_registry_free)> reg(rp,audiocpp_registry_free);
-        audiocpp_model* mp=nullptr; audiocpp_model_config mc={"omnivoice",nullptr,nullptr,nullptr};
-        check(audiocpp_model_load(reg.get(),m.c_str(),&mc,nullptr,&mp));
-        std::unique_ptr<audiocpp_model,decltype(&audiocpp_model_free)> mod(mp,audiocpp_model_free);
-        audiocpp_backend_config backend={"cpu",0,4};
-        audiocpp_session* sp=nullptr; check(audiocpp_session_create(mod.get(),"tts","offline",&backend,nullptr,&sp));
-        std::unique_ptr<audiocpp_session,decltype(&audiocpp_session_free)> session(sp,audiocpp_session_free);
+        if(steps<4||steps>48||threads<1||threads>8||speed<0.5f||speed>1.5f) throw std::runtime_error("Invalid generation settings");
+#ifndef MOVOICE_HAS_VULKAN
+        if(useVulkan) throw std::runtime_error("Vulkan is unavailable in this build");
+#endif
+        warm.ensure(m,useVulkan?"vulkan":"cpu",threads);
         std::unique_ptr<audiocpp_request,decltype(&audiocpp_request_free)> req(audiocpp_request_create(),audiocpp_request_free);
         if(!req) throw std::runtime_error("Request allocation failed");
         check(audiocpp_request_set_text(req.get(),t.c_str(),"arz"));
@@ -75,12 +112,12 @@ extern "C" JNIEXPORT jstring JNICALL Java_net_iegy_movoice_MainActivity_generate
             check(audiocpp_request_set_voice_audio(req.get(),a.samples.data(),a.samples.size()/a.channels,a.rate,a.channels));
             check(audiocpp_request_set_option(req.get(),"reference_text",tr.c_str()));
         } else if(!st.empty()) check(audiocpp_request_set_option(req.get(),"instruct",st.c_str()));
-        audiocpp_result* ap=nullptr; check(audiocpp_session_run(session.get(),req.get(),&ap));
+        audiocpp_result* ap=nullptr; check(audiocpp_session_run(warm.session.get(),req.get(),&ap));
         std::unique_ptr<audiocpp_result,decltype(&audiocpp_result_free)> result(ap,audiocpp_result_free);
         const float* samples=nullptr; size_t frames=0; int rate=0, channels=0;
         check(audiocpp_result_audio(result.get(),&samples,&frames,&rate,&channels));
         write_wav(o,samples,frames,rate,channels);
         return nullptr;
-    }catch(const std::exception& ex){return e->NewStringUTF(ex.what());}
-    catch(...){return e->NewStringUTF("Native inference failed");}
+    }catch(const std::exception& ex){std::string error=ex.what();warm.clear();return e->NewStringUTF(error.c_str());}
+    catch(...){warm.clear();return e->NewStringUTF("Native inference failed");}
 }
