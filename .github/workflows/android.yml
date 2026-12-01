@@ -41,7 +41,13 @@ jobs:
         run: bash scripts/fetch-engine.sh
       - name: Install Vulkan host shader compiler
         if: matrix.backend == 'vulkan'
-        run: sudo apt-get update && sudo apt-get install -y glslc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc
+          git clone --depth 1 --branch v1.4.341 https://github.com/KhronosGroup/Vulkan-Headers.git vendor/vulkan-headers
+          git clone --depth 1 --branch vulkan-sdk-1.4.341.0 https://github.com/KhronosGroup/SPIRV-Headers.git vendor/spirv-headers
+          test -f vendor/vulkan-headers/include/vulkan/vulkan.hpp
+          test -f vendor/spirv-headers/include/spirv/unified1/spirv.hpp
       - name: Build debug APK
         shell: bash
         run: |
