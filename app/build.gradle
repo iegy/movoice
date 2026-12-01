@@ -5,7 +5,8 @@ android {
     ndkVersion '28.2.13676358'
     defaultConfig {
         applicationId 'net.iegy.movoice'
-        minSdk 26
+        // Vulkan 1.1 core entry points are available in Android's loader from API 28.
+        minSdk (project.hasProperty('movoiceVulkan') ? 28 : 26)
         targetSdk 35
         versionCode 2
         versionName '0.2.0-dev'
